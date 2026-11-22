@@ -1011,11 +1011,26 @@
     }
   }
 
+  // 添付の表示を置く位置。入力欄の親が横並び（flex の row）なら、入力欄の隣に置くと横幅を取り合って
+  // 入力欄が潰れる（返信欄は入力欄とボタンを横に並べる）。横並びでない親に出るまでたどり、その直下に置く
+  const isFlexRow = (element) => {
+    const style = getComputedStyle(element)
+    return (style.display === 'flex' || style.display === 'inline-flex') && !style.flexDirection.startsWith('column')
+  }
+  const attachmentAnchor = (textarea) => {
+    let anchor = textarea
+    while (anchor.parentElement && anchor.parentElement !== document.body && isFlexRow(anchor.parentElement)) {
+      anchor = anchor.parentElement
+    }
+    return anchor
+  }
+
   const mountAttachmentEditor = (textarea) => {
     let state = attachmentEditors.get(textarea)
     if (!state) {
       const wrap = document.createElement('div')
       wrap.className = 'diffo-attachment-editor'
+      wrap.diffoTextarea = textarea
       const status = document.createElement('div')
       status.className = 'diffo-attachment-status'
       status.setAttribute('role', 'status')
@@ -1079,10 +1094,14 @@
         if ([...(event.dataTransfer?.types ?? [])].includes('Files')) event.preventDefault()
       })
     }
-    if (textarea.nextElementSibling !== state.wrap) textarea.insertAdjacentElement('afterend', state.wrap)
+    const anchor = attachmentAnchor(textarea)
+    if (anchor.nextElementSibling !== state.wrap) anchor.insertAdjacentElement('afterend', state.wrap)
     paintAttachments(state.gallery, attachmentLinks(textarea.value), (link) => {
       setTextareaValue(textarea, removeAttachment(textarea.value, link), false)
     })
+    // 添付も送信中の表示も無いときは隠す（空の要素で入力欄の周りの余白を変えない）
+    const empty = state.gallery.children.length === 0 && state.status.textContent === ''
+    if (state.wrap.hidden !== empty) state.wrap.hidden = empty
   }
 
   const mountCommentAttachments = (body) => {
@@ -1124,7 +1143,7 @@
   const mountAttachments = () => {
     // React が入力欄だけを外したときに、隣へ足した表示も外す。
     for (const wrap of document.querySelectorAll('.diffo-attachment-editor')) {
-      if (!wrap.previousElementSibling?.matches(attachmentSelector)) wrap.remove()
+      if (!wrap.diffoTextarea?.isConnected) wrap.remove()
     }
     for (const gallery of document.querySelectorAll('.diffo-comment-attachments')) {
       if (!gallery.previousElementSibling?.matches('.cmt-body')) gallery.remove()

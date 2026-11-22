@@ -63,6 +63,7 @@ function harness(classes = ['thread-input cbox-input']) {
         },
       }
     }
+    get isConnected() { return this === root || Boolean(this.parentElement?.isConnected) }
     get nextElementSibling() { return this.parentElement?.children[this.parentElement.children.indexOf(this) + 1] }
     get previousElementSibling() { return this.parentElement?.children[this.parentElement.children.indexOf(this) - 1] }
     get textContent() { return this.text + this.children.map((x) => x.textContent).join('') }
@@ -150,6 +151,10 @@ function harness(classes = ['thread-input cbox-input']) {
         return root.querySelectorAll(selector)
       },
     },
+    // 返信欄の作り（thread-foot と thread-input-wrap は横並びの flex）を再現する
+    getComputedStyle: (element) => (element.className.split(' ').some((name) => name === 'thread-foot' || name === 'thread-input-wrap')
+      ? { display: 'flex', flexDirection: 'row' }
+      : { display: 'block', flexDirection: 'row' }),
     localStorage: storage, sessionStorage: storage,
     HTMLElement: Element, Element, HTMLButtonElement: Element, HTMLTextAreaElement: Textarea,
     Event: class { constructor(type, options) { this.type = type; this.bubbles = options.bubbles } },
@@ -224,6 +229,34 @@ test('paste with text and files preserves native text paste without uploading; d
     await settle()
     assert.equal(h.uploads.length, 1)
   }
+})
+
+test('in the reply bar the attachment view goes below the flex rows, and stays hidden while empty', async () => {
+  const h = harness(['thread-input'])
+  const [input] = h.inputs
+  // 返信欄の作り: thread（block）> thread-foot（flex の row）> thread-input-wrap（flex の row）> textarea と送信ボタン
+  const make = (className) => { const element = h.context.document.createElement('div'); element.className = className; return element }
+  const thread = make('thread conv')
+  const foot = make('thread-foot')
+  const row = make('thread-input-wrap')
+  h.root.append(thread)
+  thread.append(foot)
+  foot.append(row)
+  row.append(input, make('btn'))
+  h.mount()
+  const view = foot.nextElementSibling
+  assert.ok(view?.className.includes('diffo-attachment-editor'))
+  assert.equal(row.children.length, 2)
+  assert.equal(view.hidden, true)
+  transfer(input, 'drop', [{ name: 'photo.png', size: 1 }])
+  await settle()
+  h.mount()
+  assert.equal(foot.nextElementSibling, view)
+  assert.equal(view.hidden, false)
+  assert.equal(view.querySelectorAll('img').length, 1)
+  input.remove()
+  h.mount()
+  assert.equal(view.parentElement, null)
 })
 
 test('attachment editor mounts are stable, remove buttons edit text, manual edits clear previews', async () => {
