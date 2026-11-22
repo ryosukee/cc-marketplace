@@ -9,6 +9,10 @@
   const restoringInputs = new WeakSet()
   const attachmentSelector = 'textarea.thread-input, textarea.cmt-edit-input'
   const attachmentThreads = new Map()
+  const attachmentStorageKey = 'diffo:attachment-tokens:v1'
+  const attachmentTokens = new Map()
+  const tokenPattern = /\[(画像|ファイル) ([1-9]\d*)\]/g
+  let attachmentSequence = 0
 
   // Markdown のリンクだけを対象にする。保存名はサーバーと同じ文字集合に限る。
   const attachmentName = (path) => {
@@ -32,7 +36,7 @@
     return links
   }
   const removeAttachment = (text, link) => {
-    const match = attachmentLinks(text).find((item) =>
+    const match = editorAttachments(text).find((item) =>
       item.path === link.path && item.start === link.start,
     )
     return match ? text.slice(0, match.start) + text.slice(match.end) : text
@@ -40,6 +44,71 @@
   const attachmentMarkdown = ({ name, path }) => {
     const label = name.replace(/[\r\n]/g, ' ').replace(/[\\\[\]]/g, '\\$&')
     return `[${label}](${/[\s()]/.test(path) ? `<${path}>` : path})`
+  }
+  const isAttachmentImage = (path) => /\.(png|jpe?g|gif|webp)$/i.test(path)
+  // 対応表は下書きと同じタブに保存する。storage が使えない場合もメモリ上では使える。
+  try {
+    const saved = JSON.parse(sessionStorage.getItem(attachmentStorageKey) ?? '{}')
+    if (Number.isSafeInteger(saved.sequence) && saved.sequence >= 0) attachmentSequence = saved.sequence
+    for (const [token, entry] of Object.entries(saved.entries ?? {})) {
+      const match = /^\[(画像|ファイル) ([1-9]\d*)\]$/.exec(token)
+      if (!match || !Number.isSafeInteger(Number(match[2]))) continue
+      attachmentSequence = Math.max(attachmentSequence, Number(match[2]))
+      if (typeof entry?.name === 'string' && typeof entry.path === 'string' && attachmentName(entry.path)) {
+        attachmentTokens.set(token, { name: entry.name, path: entry.path })
+      }
+    }
+  } catch {
+    // 読み込みに失敗しても、このタブで新しい札を使える。
+  }
+  const registerAttachment = ({ name, path }) => {
+    const token = `[${isAttachmentImage(path) ? '画像' : 'ファイル'} ${++attachmentSequence}]`
+    attachmentTokens.set(token, { name, path })
+    try {
+      sessionStorage.setItem(attachmentStorageKey, JSON.stringify({
+        sequence: attachmentSequence, entries: Object.fromEntries(attachmentTokens),
+      }))
+    } catch {
+      // 保存できない場合も、送信時にはメモリ上の対応表を使う。
+    }
+    return token
+  }
+  const editorAttachments = (text) => {
+    const links = attachmentLinks(text)
+    const tokens = []
+    for (const match of text.matchAll(tokenPattern)) {
+      const entry = attachmentTokens.get(match[0])
+      if (!entry || links.some((link) => match.index >= link.start && match.index < link.end)) continue
+      const savedName = attachmentName(entry.path)
+      tokens.push({ ...entry, savedName, url: `/api/plugin/attachments/${savedName}`, token: match[0].slice(1, -1),
+        image: isAttachmentImage(entry.path), start: match.index, end: match.index + match[0].length })
+    }
+    return [...links, ...tokens].sort((a, b) => a.start - b.start)
+  }
+  const expandAttachmentTokens = (text) => text.replace(tokenPattern, (token) => {
+    const entry = attachmentTokens.get(token)
+    return entry ? attachmentMarkdown(entry) : token
+  })
+  const tokenizeAttachmentLinks = (text) => {
+    // 後ろから差し替えて、元の本文で得た位置を保つ。番号は本文の順に振る。
+    const links = attachmentLinks(text).map((link) => ({ ...link, token: registerAttachment(link) }))
+    for (const link of links.reverse()) text = text.slice(0, link.start) + link.token + text.slice(link.end)
+    return text
+  }
+  const attachmentRequestInit = (input, init) => {
+    try {
+      const url = new URL(typeof input === 'string' ? input : input.url ?? input.href, location.href)
+      const method = (init?.method ?? input.method ?? 'GET').toUpperCase()
+      const post = method === 'POST' && /^\/api\/review\/threads(?:\/[^/]+\/messages)?$/.test(url.pathname)
+      const patch = method === 'PATCH' && /^\/api\/review\/threads\/[^/]+\/messages\/[^/]+$/.test(url.pathname)
+      if (url.origin !== location.origin || (!post && !patch) || typeof init?.body !== 'string') return init
+      const body = JSON.parse(init.body)
+      if (!body || Array.isArray(body) || typeof body.text !== 'string') return init
+      const text = expandAttachmentTokens(body.text)
+      return text === body.text ? init : { ...init, body: JSON.stringify({ ...body, text }) }
+    } catch {
+      return init
+    }
   }
   globalThis.__diffoAttachments = { attachmentName, attachmentLinks, removeAttachment, attachmentMarkdown }
   const unplacedClass = 'diffo-unplaced-thread'
@@ -750,7 +819,7 @@
       }
     }
     const wrapped = async (input, init) => {
-      const response = await original(input, init)
+      const response = await original(input, attachmentRequestInit(input, init))
       try {
         const url = new URL(typeof input === 'string' ? input : input.url, location.href)
         if (response.ok && url.origin === location.origin && url.search === '') {
@@ -975,6 +1044,57 @@
   }
 
   const attachmentEditors = new WeakMap()
+  let attachmentLightbox
+  const openAttachmentLightbox = (link) => {
+    if (!attachmentLightbox) {
+      const overlay = document.createElement('div')
+      overlay.className = 'diffo-attachment-lightbox'
+      overlay.hidden = true
+      overlay.setAttribute('role', 'dialog')
+      overlay.setAttribute('aria-modal', 'true')
+      overlay.setAttribute('aria-label', '添付画像のプレビュー')
+      const image = document.createElement('img')
+      const close = document.createElement('button')
+      close.type = 'button'
+      close.className = 'diffo-attachment-lightbox-close'
+      close.textContent = '×'
+      close.setAttribute('aria-label', '画像のプレビューを閉じる')
+      overlay.append(image, close)
+      const state = { overlay, image, close, previousFocus: null, overflow: '' }
+      const dismiss = () => {
+        if (overlay.hidden) return
+        overlay.hidden = true
+        document.body.style.overflow = state.overflow
+        if (state.previousFocus?.isConnected) state.previousFocus.focus()
+      }
+      close.addEventListener('click', dismiss)
+      overlay.addEventListener('click', (event) => { if (event.target === overlay) dismiss() })
+      document.addEventListener('keydown', (event) => {
+        if (overlay.hidden) return
+        if (event.key === 'Escape') {
+          event.preventDefault()
+          event.stopPropagation()
+          dismiss()
+        } else if (event.key === 'Tab') {
+          event.preventDefault()
+          close.focus()
+        }
+      }, true)
+      attachmentLightbox = state
+    }
+    const state = attachmentLightbox
+    // React の管理する root の外へ置き、以後の描き直しから独立させる。
+    if (state.overlay.parentElement !== document.body) document.body.append(state.overlay)
+    if (state.overlay.hidden) {
+      state.previousFocus = document.activeElement
+      state.overflow = document.body.style.overflow
+    }
+    state.image.src = link.url
+    state.image.alt = link.name
+    state.overlay.hidden = false
+    document.body.style.overflow = 'hidden'
+    state.close.focus()
+  }
   const paintAttachments = (gallery, links, remove) => {
     const key = JSON.stringify(links)
     if (gallery.dataset.key === key) return
@@ -985,19 +1105,28 @@
       card.className = 'diffo-attachment-card'
       const preview = document.createElement('a')
       preview.href = link.url
-      preview.target = '_blank'
       preview.rel = 'noopener noreferrer'
       preview.title = link.name
       if (link.image) {
+        preview.addEventListener('click', (event) => {
+          event.preventDefault()
+          openAttachmentLightbox(link)
+        })
         const image = document.createElement('img')
         image.src = link.url
         image.alt = link.name
         image.loading = 'lazy'
         preview.append(image)
       } else {
+        preview.target = '_blank'
         preview.textContent = link.name
       }
-      card.append(preview)
+      // 本文のどの札（札が無ければどのリンク）のサムネイルかを、カードの左上に出す
+      const label = document.createElement('span')
+      label.className = 'diffo-attachment-label'
+      label.textContent = link.token ?? link.name
+      label.title = link.name
+      card.append(preview, label)
       if (remove) {
         const button = document.createElement('button')
         button.type = 'button'
@@ -1027,6 +1156,7 @@
 
   const mountAttachmentEditor = (textarea) => {
     let state = attachmentEditors.get(textarea)
+    const firstMount = !state
     if (!state) {
       const wrap = document.createElement('div')
       wrap.className = 'diffo-attachment-editor'
@@ -1039,7 +1169,7 @@
       wrap.append(status, gallery)
       state = { wrap, status, gallery, pending: 0, errors: [], queue: Promise.resolve() }
       attachmentEditors.set(textarea, state)
-      const refresh = () => paintAttachments(gallery, attachmentLinks(textarea.value), (link) => {
+      const refresh = () => paintAttachments(gallery, editorAttachments(textarea.value), (link) => {
         setTextareaValue(textarea, removeAttachment(textarea.value, link), false)
       })
       textarea.addEventListener('input', refresh)
@@ -1073,8 +1203,8 @@
               const unchanged = textarea.value === selection.value
               const start = unchanged ? selection.start : textarea.selectionStart
               const end = unchanged ? selection.end : textarea.selectionEnd
-              const markdown = attachmentMarkdown({ name: file.name, path: saved.path })
-              const insertion = `${start > 0 && !/\s/.test(textarea.value[start - 1]) ? ' ' : ''}${markdown} `
+              const token = registerAttachment({ name: file.name, path: saved.path })
+              const insertion = `${start > 0 && !/\s/.test(textarea.value[start - 1]) ? ' ' : ''}${token} `
               setTextareaValue(textarea, textarea.value.slice(0, start) + insertion + textarea.value.slice(end), false)
               const cursor = start + insertion.length
               textarea.setSelectionRange(cursor, cursor)
@@ -1094,9 +1224,14 @@
         if ([...(event.dataTransfer?.types ?? [])].includes('Files')) event.preventDefault()
       })
     }
+    // 編集を開いたときだけ、保存済みの絶対パスを短い札へ戻す。
+    if (firstMount && textarea.classList.contains('cmt-edit-input')) {
+      const text = tokenizeAttachmentLinks(textarea.value)
+      if (text !== textarea.value) setTextareaValue(textarea, text, false)
+    }
     const anchor = attachmentAnchor(textarea)
     if (anchor.nextElementSibling !== state.wrap) anchor.insertAdjacentElement('afterend', state.wrap)
-    paintAttachments(state.gallery, attachmentLinks(textarea.value), (link) => {
+    paintAttachments(state.gallery, editorAttachments(textarea.value), (link) => {
       setTextareaValue(textarea, removeAttachment(textarea.value, link), false)
     })
     // 添付も送信中の表示も無いときは隠す（空の要素で入力欄の周りの余白を変えない）
