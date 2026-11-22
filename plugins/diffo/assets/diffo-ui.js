@@ -9,6 +9,7 @@
   const restoringInputs = new WeakSet()
   const attachmentSelector = 'textarea.thread-input, textarea.cmt-edit-input'
   const attachmentThreads = new Map()
+  let attachmentReviewThreads = []
   const attachmentStorageKey = 'diffo:attachment-tokens:v1'
   const attachmentTokens = new Map()
   const tokenPattern = /\[(画像|ファイル) ([1-9]\d*)\]/g
@@ -59,7 +60,7 @@
       }
     }
   } catch {
-    // 読み込みに失敗しても、このタブで新しい札を使える。
+    // 読み込みに失敗しても、このタブで新しいラベルを使える。
   }
   const registerAttachment = ({ name, path }) => {
     const token = `[${isAttachmentImage(path) ? '画像' : 'ファイル'} ${++attachmentSequence}]`
@@ -72,6 +73,15 @@
       // 保存できない場合も、送信時にはメモリ上の対応表を使う。
     }
     return token
+  }
+  // 同じ絶対パスに対応する画像ラベルのうち、最小の番号を使う。
+  const postedAttachmentLabel = (link) => {
+    let smallest = Infinity
+    for (const [token, entry] of attachmentTokens) {
+      const match = /^\[画像 ([1-9]\d*)\]$/.exec(token)
+      if (entry.path === link.path && match) smallest = Math.min(smallest, Number(match[1]))
+    }
+    return Number.isFinite(smallest) ? `画像 ${smallest}` : link.name
   }
   const editorAttachments = (text) => {
     const links = attachmentLinks(text)
@@ -825,6 +835,7 @@
         if (response.ok && url.origin === location.origin && url.search === '') {
           if (url.pathname === '/api/review') {
             const review = await response.clone().json()
+            attachmentReviewThreads = review.threads ?? []
             attachmentThreads.clear()
             for (const thread of review.threads ?? []) attachmentThreads.set(thread.id, thread.messages ?? [])
             // リンク先だけの編集では sanitize 後の HTML が同じになるため、DOM の通知に頼らない。
@@ -1074,6 +1085,7 @@
         if (event.key === 'Escape') {
           event.preventDefault()
           event.stopPropagation()
+          event.diffoAttachmentHandled = true
           dismiss()
         } else if (event.key === 'Tab') {
           event.preventDefault()
@@ -1094,6 +1106,190 @@
     state.overlay.hidden = false
     document.body.style.overflow = 'hidden'
     state.close.focus()
+  }
+
+  const attachmentListButtonClass = 'diffo-attachment-list-button'
+  let attachmentList
+  const attachmentLocation = (anchor) => {
+    if (anchor?.kind === 'changeset') return 'the whole changeset'
+    if (anchor?.kind === 'file') return anchor.path
+    if (anchor?.kind === 'hunk') {
+      return `${anchor.path}:${lineRange(anchor.line, anchor.endLine)}${anchor.side === 'old' ? ' (old side)' : ''}`
+    }
+    if (anchor?.kind === 'layer') return `layer “${anchor.title}”`
+    if (anchor?.kind === 'commit') return `commit ${anchor.sha?.slice(0, 7)} “${anchor.subject}”`
+    return '場所不明'
+  }
+  const listAttachmentImages = () => {
+    const images = new Map()
+    for (const thread of attachmentReviewThreads) {
+      for (const message of thread.messages ?? []) {
+        for (const link of attachmentLinks(message.text ?? '')) {
+          if (link.image && !images.has(link.path)) {
+            images.set(link.path, { ...link, threadId: thread.id, place: `${postedAttachmentLabel(link)} · ${attachmentLocation(thread.anchor)}` })
+          }
+        }
+      }
+    }
+    for (const [token, entry] of attachmentTokens) {
+      if (!isAttachmentImage(entry.path) || images.has(entry.path)) continue
+      images.set(entry.path, { ...entry, url: `/api/plugin/attachments/${attachmentName(entry.path)}`,
+        place: `${token.slice(1, -1)} · 送る前` })
+    }
+    return [...images.values()]
+  }
+  const ensureAttachmentList = () => {
+    if (attachmentList) return attachmentList
+    const overlay = document.createElement('div')
+    overlay.className = 'diffo-attachment-list'
+    overlay.hidden = true
+    overlay.setAttribute('role', 'dialog')
+    overlay.setAttribute('aria-modal', 'true')
+    overlay.setAttribute('aria-label', '添付の画像の一覧')
+    const panel = document.createElement('div')
+    panel.className = 'diffo-attachment-list-panel'
+    const title = document.createElement('h2')
+    title.textContent = '添付の画像の一覧'
+    const close = document.createElement('button')
+    close.type = 'button'
+    close.className = 'diffo-attachment-lightbox-close'
+    close.textContent = '×'
+    close.setAttribute('aria-label', '添付の画像の一覧を閉じる')
+    const status = document.createElement('p')
+    status.setAttribute('role', 'status')
+    const gallery = document.createElement('div')
+    gallery.className = 'diffo-attachment-list-grid'
+    panel.append(title, close, status, gallery)
+    overlay.append(panel)
+    const state = { overlay, close, status, gallery, opener: null, overflow: '', request: 0, navigation: 0 }
+    state.dismiss = () => {
+      if (overlay.hidden) return
+      overlay.hidden = true
+      state.navigation++
+      document.body.style.overflow = state.overflow
+      const opener = state.opener?.isConnected ? state.opener : document.querySelector(`.${attachmentListButtonClass}`)
+      opener?.focus()
+    }
+    close.addEventListener('click', state.dismiss)
+    overlay.addEventListener('click', (event) => { if (event.target === overlay) state.dismiss() })
+    document.addEventListener('keydown', (event) => {
+      if (overlay.hidden || (attachmentLightbox && !attachmentLightbox.overlay.hidden) || event.diffoAttachmentHandled) return
+      if (event.key === 'Escape') {
+        event.preventDefault()
+        event.stopPropagation()
+        state.dismiss()
+      } else if (event.key === 'Tab') {
+        const controls = [close, ...gallery.querySelectorAll('button')]
+        const index = controls.indexOf(document.activeElement)
+        event.preventDefault()
+        controls[(index + (event.shiftKey ? -1 : 1) + controls.length) % controls.length].focus()
+      }
+    }, true)
+    document.body.append(overlay)
+    attachmentList = state
+    return state
+  }
+  const jumpToAttachmentThread = (state, threadId) => {
+    const findThread = () => [...document.querySelectorAll('.thread[data-thread-id]')]
+      .find((thread) => thread.dataset.threadId === threadId)
+    const finish = (thread) => {
+      state.dismiss()
+      thread.scrollIntoView({ block: 'center', behavior: 'smooth' })
+    }
+    const thread = findThread()
+    if (thread) return finish(thread)
+    // Diffo 0.30.0 の Threads / Jump to は React 内の callback でファイルを開く。
+    // 公開された hash やストアは無い。既存の Threads 行があれば、その移動ボタンだけを押す。
+    const row = [...document.querySelectorAll('.crow[data-thread]')]
+      .find((candidate) => candidate.dataset.thread === threadId)
+    const pick = row?.querySelector('button.crow-pick')
+    const failed = () => { state.status.textContent = 'スレッドへ移れませんでした。Threads または Jump to から対象のスレッドを開いてください。' }
+    if (!pick || pick.disabled) return failed()
+    const navigation = ++state.navigation
+    pick.click()
+    const retry = (remaining) => {
+      if (state.overlay.hidden || navigation !== state.navigation) return
+      const target = findThread()
+      if (target) finish(target)
+      else if (remaining > 0) setTimeout(() => retry(remaining - 1), 50)
+      else failed()
+    }
+    retry(30)
+  }
+  const paintAttachmentList = (state) => {
+    const images = listAttachmentImages()
+    state.status.textContent = images.length ? '' : '添付の画像はまだありません'
+    const key = JSON.stringify(images)
+    if (state.gallery.dataset.key === key) return
+    state.gallery.dataset.key = key
+    state.gallery.replaceChildren()
+    for (const link of images) {
+      const card = document.createElement('div')
+      card.className = 'diffo-attachment-list-card'
+      const preview = document.createElement('button')
+      preview.type = 'button'
+      preview.className = 'diffo-attachment-list-preview'
+      preview.title = link.name
+      preview.setAttribute('aria-label', `画像「${link.name}」を大きく表示`)
+      const image = document.createElement('img')
+      image.src = link.url
+      image.alt = link.name
+      image.loading = 'lazy'
+      preview.append(image)
+      preview.addEventListener('click', () => openAttachmentLightbox(link))
+      const place = document.createElement('p')
+      place.textContent = link.place
+      card.append(preview, place)
+      if (link.threadId !== undefined) {
+        const jump = document.createElement('button')
+        jump.type = 'button'
+        jump.className = 'btn btn-ghost'
+        jump.textContent = 'スレッドへ移る'
+        jump.addEventListener('click', () => jumpToAttachmentThread(state, link.threadId))
+        card.append(jump)
+      }
+      state.gallery.append(card)
+    }
+  }
+  const openAttachmentList = async (opener) => {
+    const state = ensureAttachmentList()
+    if (state.overlay.hidden) state.overflow = document.body.style.overflow
+    state.opener = opener
+    state.overlay.hidden = false
+    document.body.style.overflow = 'hidden'
+    paintAttachmentList(state)
+    state.close.focus()
+    // 開くたびに読み直す。fetch wrapper が元本文と anchor の両方を保持する。
+    const request = ++state.request
+    try {
+      const response = await fetch('/api/review')
+      if (!response.ok) throw new Error('review unavailable')
+      if (!state.overlay.hidden && request === state.request) paintAttachmentList(state)
+    } catch {
+      if (!state.overlay.hidden && request === state.request) {
+        state.status.textContent = 'コメントの最新情報を取得できませんでした。'
+      }
+    }
+  }
+  const mountAttachmentListButton = () => {
+    const header = document.querySelector('header.top')
+    if (!header) return
+    const finish = [...header.querySelectorAll('button.btn-primary')]
+      .find((button) => button.textContent.trim() === 'Finish review')
+    if (!finish) return
+    const buttons = [...header.querySelectorAll(`.${attachmentListButtonClass}`)]
+    let button = buttons.shift()
+    for (const duplicate of buttons) duplicate.remove()
+    if (!button) {
+      button = document.createElement('button')
+      button.type = 'button'
+      button.className = `btn btn-ghost btn-icon ${attachmentListButtonClass}`
+      button.setAttribute('aria-label', '添付の画像の一覧')
+      button.title = '添付の画像の一覧'
+      button.innerHTML = '<svg class="icon" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><rect x="3" y="3" width="18" height="18" rx="3"/><circle cx="8" cy="8" r="1.5"/><path d="m3 17 5-5 4 4 4-6 5 7"/></svg>'
+      button.addEventListener('click', () => openAttachmentList(button))
+    }
+    if (finish.previousElementSibling !== button) finish.insertAdjacentElement('beforebegin', button)
   }
   const paintAttachments = (gallery, links, remove) => {
     const key = JSON.stringify(links)
@@ -1121,7 +1317,7 @@
         preview.target = '_blank'
         preview.textContent = link.name
       }
-      // 本文のどの札（札が無ければどのリンク）のサムネイルかを、カードの左上に出す
+      // 添付のラベルをカードの左上に出す。ラベルが無ければファイル名を出す。
       const label = document.createElement('span')
       label.className = 'diffo-attachment-label'
       label.textContent = link.token ?? link.name
@@ -1224,7 +1420,7 @@
         if ([...(event.dataTransfer?.types ?? [])].includes('Files')) event.preventDefault()
       })
     }
-    // 編集を開いたときだけ、保存済みの絶対パスを短い札へ戻す。
+    // 編集を開いたときだけ、保存済みの絶対パスを短いラベルへ戻す。
     if (firstMount && textarea.classList.contains('cmt-edit-input')) {
       const text = tokenizeAttachmentLinks(textarea.value)
       if (text !== textarea.value) setTextareaValue(textarea, text, false)
@@ -1272,7 +1468,7 @@
       gallery.className = 'diffo-attachment-gallery diffo-comment-attachments'
       body.insertAdjacentElement('afterend', gallery)
     }
-    paintAttachments(gallery, links)
+    paintAttachments(gallery, links.map((link) => ({ ...link, token: postedAttachmentLabel(link) })))
   }
 
   const mountAttachments = () => {
@@ -1541,6 +1737,7 @@
     clearSubmittedDrafts()
     restoreDrafts()
     mountAttachments()
+    mountAttachmentListButton()
     markSettledSections()
     markResolvedOnlyRows()
     markPlacedThreads()

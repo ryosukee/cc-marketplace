@@ -75,13 +75,23 @@ function harness(classes = ['thread-input cbox-input'], options = {}) {
     get previousElementSibling() { return this.parentElement?.children[this.parentElement.children.indexOf(this) - 1] }
     get textContent() { return this.text + this.children.map((x) => x.textContent).join('') }
     set textContent(value) { this.text = value; this.children = []; mutations++ }
+    get innerHTML() { return this.html ?? '' }
+    set innerHTML(value) { this.html = value; mutations++ }
     setAttribute(key, value) { this.attrs[key] = value; mutations++ }
     getAttribute(key) { return this.attrs[key] ?? null }
     hasAttribute(key) { return key in this.attrs }
     matches(selector) {
       return selector.split(', ').some((part) => {
-        const [tag, ...classes] = part.split('.')
-        return (!tag || tag === this.tag) && classes.every((c) => this.classList.contains(c))
+        let attributesMatch = true
+        const simple = part.replace(/\[([\w-]+)(?:="([^"]*)")?\]/g, (_, name, value) => {
+          const actual = name.startsWith('data-')
+            ? this.dataset[name.slice(5).replace(/-([a-z])/g, (_, c) => c.toUpperCase())]
+            : this.getAttribute(name)
+          if (actual == null || value !== undefined && actual !== value) attributesMatch = false
+          return ''
+        })
+        const [tag, ...classes] = simple.split('.')
+        return attributesMatch && (!tag || tag === this.tag) && classes.every((c) => this.classList.contains(c))
       })
     }
     closest(selector) {
@@ -103,15 +113,17 @@ function harness(classes = ['thread-input cbox-input'], options = {}) {
     }
     replaceChildren() { for (const child of this.children) child.parentElement = null; this.children = []; this.text = ''; mutations++ }
     insertAdjacentElement(position, child) {
-      assert.equal(position, 'afterend')
+      assert.ok(['afterend', 'beforebegin'].includes(position))
       if (child.parentElement) child.remove()
       child.parentElement = this.parentElement
-      this.parentElement.children.splice(this.parentElement.children.indexOf(this) + 1, 0, child)
+      this.parentElement.children.splice(this.parentElement.children.indexOf(this) + (position === 'afterend' ? 1 : 0), 0, child)
       mutations++
     }
     remove() { this.parentElement.children.splice(this.parentElement.children.indexOf(this), 1); this.parentElement = null; mutations++ }
     addEventListener(type, fn) { (this.listeners[type] ??= []).push(fn) }
     focus() { context.document.activeElement = this }
+    click() { this.dispatchEvent({ type: 'click' }) }
+    scrollIntoView(options) { this.scrolled = options }
     dispatchEvent(event) {
       event.target ??= this
       this.events.push(event)
@@ -127,6 +139,20 @@ function harness(classes = ['thread-input cbox-input'], options = {}) {
     setSelectionRange(start, end) { this.selectionStart = start; this.selectionEnd = end }
   }
   const root = new Element()
+  const makeHeader = () => {
+    const header = new Element('header')
+    header.className = 'top'
+    const search = new Element('button')
+    search.className = 'btn btn-ghost btn-icon'
+    search.setAttribute('aria-label', 'Jump to a layer, file, thread or action')
+    const finish = new Element('button')
+    finish.className = 'btn btn-primary'
+    finish.textContent = 'Finish review'
+    header.append(search, finish)
+    root.append(header)
+    return header
+  }
+  const header = options.header ? makeHeader() : null
   const inputs = classes.map((className, index) => {
     const input = new Textarea()
     input.className = className
@@ -157,6 +183,9 @@ function harness(classes = ['thread-input cbox-input'], options = {}) {
   const requests = []
   const scheduled = []
   let reviewText = `[写真](${attachmentPath})`
+  let reviewThreads
+  let reviewFailure = false
+  let reviewDeferred
   const storage = options.storage ?? memoryStorage()
   const context = {
     document: {
@@ -166,9 +195,9 @@ function harness(classes = ['thread-input cbox-input'], options = {}) {
         if (type === 'DOMContentLoaded') ready.push(fn)
         else (documentListeners[type] ??= []).push(fn)
       },
-      querySelector: () => null,
+      querySelector: (selector) => root.querySelector(selector),
       querySelectorAll: (selector) => {
-        if (selector === 'textarea.thread-input' && !options.reply || selector === '.thread[data-thread-id]') return []
+        if (selector === 'textarea.thread-input' && !options.reply) return []
         return root.querySelectorAll(selector)
       },
     },
@@ -184,7 +213,10 @@ function harness(classes = ['thread-input cbox-input'], options = {}) {
     setTimeout: (fn) => scheduled.push(fn),
     fetch: async (url, options) => {
       requests.push({ url, options })
-      if (url === '/api/review') return { ok: true, clone: () => ({ json: async () => ({ threads: [{ id: 't1', messages: [{ text: reviewText }] }] }) }) }
+      if (url === '/api/review') {
+        if (reviewDeferred) await reviewDeferred
+        return { ok: !reviewFailure, clone: () => ({ json: async () => ({ threads: reviewThreads ?? [{ id: 't1', messages: [{ text: reviewText }] }] }) }) }
+      }
       if (url !== '/api/plugin/attachments') return { ok: true }
       assert.equal(url, '/api/plugin/attachments')
       uploads.push(options)
@@ -196,9 +228,11 @@ function harness(classes = ['thread-input cbox-input'], options = {}) {
   }
   vm.runInNewContext(source, context)
   ready[0]()
-  return { root, inputs, body, message, context, storage, requests, mount: () => mount(), mutations: () => mutations, uploads,
+  return { root, inputs, body, message, thread, header, makeHeader, context, storage, requests, mount: () => mount(), mutations: () => mutations, uploads,
     documentEvent: (event) => { for (const listener of documentListeners[event.type] ?? []) listener(event) },
     setFail: () => { fail = true }, defer: (promise) => { deferred = promise },
+    setThreads: (threads) => { reviewThreads = threads }, failReview: () => { reviewFailure = true },
+    deferReview: (promise) => { reviewDeferred = promise },
     setReview: (text) => { reviewText = text }, flush: () => { while (scheduled.length) scheduled.shift()() } }
 }
 function transfer(input, type, files, text = '') {
@@ -398,7 +432,7 @@ test('token and legacy link previews follow source order and remove the selected
   input.dispatchEvent({ type: 'input' })
   const cards = () => input.nextElementSibling.querySelectorAll('.diffo-attachment-card')
   assert.equal(cards().length, 3)
-  // カードの左上の表示で、本文のどの札（札が無ければどのリンク）のサムネイルかが分かる
+  // カードの左上の表示で、本文のどのラベル（ラベルが無ければどのリンク）のサムネイルかが分かる
   assert.deepEqual(cards().map((card) => card.querySelector('.diffo-attachment-label').textContent), ['画像 1', 'notes', '画像 1'])
   cards()[2].querySelector('button').dispatchEvent({ type: 'click' })
   assert.equal(input.value, `[画像 1] ${legacy}  [画像 99]`)
@@ -586,4 +620,332 @@ test('non-image previews remain download links in both composers and posted comm
   assert.equal(posted.href, links[1].href)
   assert.equal(posted.listeners.click, undefined)
   assert.equal(h.root.querySelectorAll('.diffo-attachment-lightbox').length, 0)
+})
+
+async function openList(h) {
+  h.root.querySelector('.diffo-attachment-list-button').click()
+  await settle()
+  return h.root.querySelector('.diffo-attachment-list')
+}
+const listCards = (overlay) => overlay.querySelectorAll('.diffo-attachment-list-card')
+const escape = (h) => h.documentEvent({ type: 'keydown', key: 'Escape', preventDefault() {}, stopPropagation() {} })
+
+test('header image list button mounts before Finish review once and survives React header replacement', () => {
+  const h = harness([], { header: true })
+  const button = h.header.querySelector('.diffo-attachment-list-button')
+  assert.equal(button.className, 'btn btn-ghost btn-icon diffo-attachment-list-button')
+  assert.equal(button.getAttribute('aria-label'), '添付の画像の一覧')
+  assert.equal(button.title, '添付の画像の一覧')
+  assert.match(button.innerHTML, /^<svg.*aria-hidden="true"/)
+  assert.equal(button.nextElementSibling.textContent, 'Finish review')
+  const before = h.mutations()
+  h.mount()
+  assert.equal(h.mutations(), before)
+  const finish = button.nextElementSibling
+  button.remove()
+  finish.insertAdjacentElement('afterend', button)
+  h.mount()
+  assert.equal(button.nextElementSibling, finish)
+  const duplicate = h.context.document.createElement('button')
+  duplicate.className = 'diffo-attachment-list-button'
+  h.header.append(duplicate)
+  h.mount()
+  assert.equal(h.header.querySelectorAll('.diffo-attachment-list-button').length, 1)
+  h.header.remove()
+  const replacement = h.makeHeader()
+  h.mount()
+  assert.equal(h.root.querySelectorAll('.diffo-attachment-list-button').length, 1)
+  assert.equal(replacement.querySelector('.diffo-attachment-list-button').nextElementSibling.textContent, 'Finish review')
+  const after = h.mutations()
+  h.mount()
+  assert.equal(h.mutations(), after)
+})
+
+test('image list combines original messages and stored tokens, labels anchors, deduplicates paths and excludes other files', async () => {
+  const storage = memoryStorage()
+  const draftPath = '/tmp/diffo-attachments/abc123/draft.WebP'
+  storage.setItem('diffo:attachment-tokens:v1', JSON.stringify({ sequence: 6, entries: {
+    '[画像 1]': { name: 'stored photo', path: attachmentPath },
+    '[ファイル 2]': { name: 'notes', path: otherPath },
+    '[画像 3]': { name: 'draft', path: draftPath },
+    '[画像 4]': { name: 'duplicate draft', path: draftPath },
+    '[ファイル 5]': { name: 'vector', path: '/tmp/diffo-attachments/abc123/a.svg' },
+    '[ファイル 6]': { name: 'pdf', path: '/tmp/diffo-attachments/abc123/a.pdf' },
+  } }))
+  const h = harness([], { header: true, storage })
+  h.setThreads([
+    { id: 't1', anchor: { kind: 'hunk', path: 'src/a.js', line: 12, endLine: 14, side: 'old' }, messages: [
+      { text: `[posted photo](${attachmentPath}) [notes](${otherPath})` },
+      { text: `[again](${attachmentPath}) [gif](/tmp/diffo-attachments/abc123/a.GIF)` },
+    ] },
+    { id: 't2', anchor: { kind: 'changeset' }, messages: [{ text: '[jpg](/tmp/diffo-attachments/abc123/a.JPEG)' }] },
+    { id: 't3', anchor: { kind: 'file', path: 'README.md' }, messages: [{ text: '[webp](/tmp/diffo-attachments/abc123/a.webp)' }] },
+    { id: 't4', anchor: { kind: 'hunk', path: 'b.js', line: 9, side: 'new' }, messages: [
+      { text: `[same basename, different absolute path](/private/tmp/diffo-attachments/abc123/123-abc-photo.png) [svg](/tmp/diffo-attachments/abc123/a.svg)` },
+    ] },
+  ])
+  const overlay = await openList(h)
+  const cards = listCards(overlay)
+  assert.equal(cards.length, 6)
+  assert.deepEqual(cards.map((card) => card.querySelector('p').textContent), [
+    '画像 1 · src/a.js:12〜14 (old side)', 'gif · src/a.js:12〜14 (old side)', 'jpg · the whole changeset', 'webp · README.md', 'same basename, different absolute path · b.js:9', '画像 3 · 送る前',
+  ])
+  assert.deepEqual(cards.map((card) => card.querySelector('img').alt), ['posted photo', 'gif', 'jpg', 'webp', 'same basename, different absolute path', 'draft'])
+  assert.ok(cards.every((card) => card.querySelector('img').loading === 'lazy'))
+  assert.equal(cards[0].querySelectorAll('button').length, 2)
+  assert.equal(cards.at(-1).querySelectorAll('button').length, 1)
+  assert.equal(h.requests.filter((r) => r.url === '/api/review').length, 1)
+})
+
+test('image list also includes in-memory tokens when sessionStorage is unavailable', async () => {
+  const storage = { getItem() { throw Error('blocked') }, setItem() { throw Error('blocked') } }
+  const h = harness(undefined, { header: true, storage })
+  h.setThreads([])
+  transfer(h.inputs[0], 'drop', [{ name: 'photo.png', size: 1 }])
+  await settle()
+  const overlay = await openList(h)
+  assert.equal(listCards(overlay).length, 1)
+  assert.equal(listCards(overlay)[0].querySelector('p').textContent, '画像 1 · 送る前')
+})
+
+test('empty image list reuses one body overlay, restores focus and closes by Escape, backdrop and close button', async () => {
+  const h = harness([], { header: true })
+  h.setThreads([])
+  h.root.style.overflow = 'auto'
+  const opener = h.header.querySelector('.diffo-attachment-list-button')
+  const overlay = await openList(h)
+  const close = overlay.querySelector('button')
+  assert.equal(overlay.parentElement, h.context.document.body)
+  assert.equal(overlay.getAttribute('role'), 'dialog')
+  assert.equal(overlay.getAttribute('aria-modal'), 'true')
+  assert.match(overlay.textContent, /添付の画像はまだありません/)
+  assert.equal(h.context.document.activeElement, close)
+  assert.equal(h.root.style.overflow, 'hidden')
+  overlay.dispatchEvent({ type: 'click', target: overlay.querySelector('.diffo-attachment-list-panel') })
+  assert.equal(overlay.hidden, false)
+  escape(h)
+  assert.equal(overlay.hidden, true)
+  assert.equal(h.context.document.activeElement, opener)
+  assert.equal(h.root.style.overflow, 'auto')
+  assert.equal(await openList(h), overlay)
+  overlay.click()
+  assert.equal(overlay.hidden, true)
+  assert.equal(h.context.document.activeElement, opener)
+  await openList(h)
+  close.click()
+  assert.equal(overlay.hidden, true)
+  assert.equal(h.root.querySelectorAll('.diffo-attachment-list').length, 1)
+  await openList(h)
+  h.header.remove()
+  const replacement = h.makeHeader()
+  h.mount()
+  close.click()
+  assert.equal(h.context.document.activeElement, replacement.querySelector('.diffo-attachment-list-button'))
+})
+
+test('image list reads latest review on every open and retains cached images on fetch failure', async () => {
+  const h = harness([], { header: true })
+  const overlay = await openList(h)
+  assert.equal(listCards(overlay).length, 1)
+  escape(h)
+  h.setThreads([])
+  await openList(h)
+  assert.equal(listCards(overlay).length, 0)
+  assert.match(overlay.textContent, /添付の画像はまだありません/)
+  escape(h)
+  h.setThreads([{ id: 't1', anchor: { kind: 'file', path: 'a.js' }, messages: [{ text: `[photo](${attachmentPath})` }] }])
+  await h.context.fetch('/api/review')
+  h.failReview()
+  await openList(h)
+  assert.equal(listCards(overlay).length, 1)
+  assert.match(overlay.textContent, /最新情報を取得できませんでした/)
+})
+
+test('jump from image list closes overlay and scrolls the exact thread ID without selector interpolation', async () => {
+  const h = harness([], { header: true })
+  h.thread.dataset.threadId = 't"quoted'
+  h.setThreads([{ id: 't"quoted', anchor: { kind: 'changeset' }, messages: [{ text: `[photo](${attachmentPath})` }] }])
+  const overlay = await openList(h)
+  listCards(overlay)[0].querySelectorAll('button')[1].click()
+  assert.equal(overlay.hidden, true)
+  assert.equal(h.thread.scrolled.block, 'center')
+  assert.equal(h.root.style.overflow, '')
+})
+
+test('missing thread reports failure in popup and uses existing Threads pick button when available', async () => {
+  const h = harness([], { header: true })
+  h.thread.remove()
+  const overlay = await openList(h)
+  const jump = listCards(overlay)[0].querySelectorAll('button')[1]
+  jump.click()
+  assert.equal(overlay.hidden, false)
+  assert.match(overlay.textContent, /スレッドへ移れませんでした/)
+  const row = h.context.document.createElement('div')
+  row.className = 'crow'
+  row.dataset.thread = 't1'
+  const pick = h.context.document.createElement('button')
+  pick.className = 'crow-pick'
+  let clicks = 0
+  pick.addEventListener('click', () => {
+    clicks++
+    h.context.setTimeout(() => h.root.append(h.thread), 0)
+  })
+  row.append(pick)
+  h.root.append(row)
+  jump.click()
+  h.flush()
+  assert.equal(clicks, 1)
+  assert.equal(overlay.hidden, true)
+  assert.equal(h.thread.scrolled.block, 'center')
+})
+
+test('Threads navigation timeout keeps failure inside popup and closing cancels pending navigation', async () => {
+  const h = harness([], { header: true })
+  h.thread.remove()
+  const overlay = await openList(h)
+  const row = h.context.document.createElement('div')
+  row.className = 'crow'
+  row.dataset.thread = 't1'
+  const pick = h.context.document.createElement('button')
+  pick.className = 'crow-pick'
+  row.append(pick)
+  h.root.append(row)
+  listCards(overlay)[0].querySelectorAll('button')[1].click()
+  h.flush()
+  assert.equal(overlay.hidden, false)
+  assert.match(overlay.textContent, /スレッドへ移れませんでした/)
+  listCards(overlay)[0].querySelectorAll('button')[1].click()
+  escape(h)
+  h.root.append(h.thread)
+  h.flush()
+  assert.equal(h.thread.scrolled, undefined)
+})
+
+test('image list opens shared lightbox and Escape dismisses only the top dialog in both creation orders', async () => {
+  for (const lightboxFirst of [false, true]) {
+    const h = harness(undefined, { header: true })
+    if (lightboxFirst) {
+      transfer(h.inputs[0], 'drop', [{ name: 'photo.png', size: 1 }])
+      await settle()
+      h.inputs[0].nextElementSibling.querySelector('a').dispatchEvent({ type: 'click', preventDefault() {} })
+      escape(h)
+    }
+    const overlay = await openList(h)
+    const preview = listCards(overlay)[0].querySelector('button')
+    preview.focus()
+    preview.click()
+    const lightbox = h.root.querySelector('.diffo-attachment-lightbox')
+    assert.equal(lightbox.hidden, false)
+    assert.equal(lightbox.querySelector('img').src, listCards(overlay)[0].querySelector('img').src)
+    assert.equal(h.root.querySelectorAll('.diffo-attachment-lightbox').length, 1)
+    escape(h)
+    assert.equal(lightbox.hidden, true)
+    assert.equal(overlay.hidden, false)
+    assert.equal(h.context.document.activeElement, preview)
+    assert.equal(h.root.style.overflow, 'hidden')
+    const close = overlay.querySelector('button')
+    close.focus()
+    h.documentEvent({ type: 'keydown', key: 'Tab', shiftKey: true, preventDefault() {} })
+    assert.equal(h.context.document.activeElement, listCards(overlay)[0].querySelectorAll('button')[1])
+    h.documentEvent({ type: 'keydown', key: 'Tab', shiftKey: false, preventDefault() {} })
+    assert.equal(h.context.document.activeElement, close)
+    escape(h)
+    assert.equal(overlay.hidden, true)
+    assert.equal(h.root.style.overflow, '')
+  }
+})
+
+test('closing image list while review fetch is pending does not reopen it', async () => {
+  const h = harness([], { header: true })
+  let finish
+  h.deferReview(new Promise((resolve) => { finish = resolve }))
+  h.header.querySelector('.diffo-attachment-list-button').click()
+  const overlay = h.root.querySelector('.diffo-attachment-list')
+  escape(h)
+  finish()
+  await settle()
+  assert.equal(overlay.hidden, true)
+  assert.equal(h.context.document.activeElement, h.header.querySelector('.diffo-attachment-list-button'))
+})
+
+function storedImageLabels() {
+  const storage = memoryStorage()
+  storage.setItem('diffo:attachment-tokens:v1', JSON.stringify({ sequence: 10, entries: {
+    '[画像 10]': { name: 'later', path: attachmentPath },
+    '[画像 2]': { name: 'earlier', path: attachmentPath },
+    '[画像 1]': { name: 'same basename', path: attachmentPath.replace('/tmp/', '/private/tmp/') },
+  } }))
+  return storage
+}
+const postedLabel = (h) => h.body.nextElementSibling.querySelector('.diffo-attachment-label').textContent
+
+test('posted thumbnail displays the image label restored from sessionStorage', async () => {
+  const storage = memoryStorage()
+  storage.setItem('diffo:attachment-tokens:v1', JSON.stringify({ sequence: 3, entries: {
+    '[画像 3]': { name: 'photo.png', path: attachmentPath },
+  } }))
+  const h = harness([], { storage })
+  await h.context.fetch('/api/review')
+  h.mount()
+  assert.equal(postedLabel(h), '画像 3')
+})
+
+test('posted thumbnail falls back to the filename without a matching image label', async () => {
+  const h = harness([])
+  await h.context.fetch('/api/review')
+  h.mount()
+  assert.equal(postedLabel(h), '写真')
+})
+
+test('posted thumbnail selects the smallest numeric image label for the exact absolute path', async () => {
+  const h = harness([], { storage: storedImageLabels() })
+  await h.context.fetch('/api/review')
+  h.mount()
+  assert.equal(postedLabel(h), '画像 2')
+})
+
+test('posted thumbnail with an image label does not mutate DOM on the second mount', async () => {
+  const h = harness([], { storage: storedImageLabels() })
+  await h.context.fetch('/api/review')
+  h.mount()
+  const gallery = h.body.nextElementSibling
+  const card = gallery.children[0]
+  const before = h.mutations()
+  h.mount()
+  assert.equal(h.mutations(), before)
+  assert.equal(h.body.nextElementSibling, gallery)
+  assert.equal(gallery.children[0], card)
+})
+
+test('posted thumbnail refreshes when this tab registers a matching label later', async () => {
+  const h = harness()
+  await h.context.fetch('/api/review')
+  h.mount()
+  assert.equal(postedLabel(h), '写真')
+  transfer(h.inputs[0], 'drop', [{ name: 'photo.png', size: 1 }])
+  await settle()
+  h.mount()
+  assert.equal(postedLabel(h), '画像 1')
+  const card = h.body.nextElementSibling.children[0]
+  const before = h.mutations()
+  transfer(h.inputs[0], 'drop', [{ name: 'notes.txt', size: 1 }])
+  await settle()
+  h.mount()
+  assert.equal(postedLabel(h), '画像 1')
+  assert.equal(h.body.nextElementSibling.children[0], card)
+  assert.ok(h.mutations() > before) // 入力欄には新しい添付が増える。
+  const after = h.mutations()
+  h.mount()
+  assert.equal(h.mutations(), after)
+})
+
+test('image list displays the smallest posted image label beside its location', async () => {
+  const h = harness([], { header: true, storage: storedImageLabels() })
+  h.setThreads([{ id: 't1', anchor: { kind: 'file', path: 'a.js' }, messages: [
+    { text: `[photo](${attachmentPath}) [unmapped](/tmp/diffo-attachments/abc123/unmapped.png)` },
+  ] }])
+  const overlay = await openList(h)
+  assert.deepEqual(listCards(overlay).slice(0, 2).map((card) => card.querySelector('p').textContent), [
+    '画像 2 · a.js', 'unmapped · a.js',
+  ])
 })
