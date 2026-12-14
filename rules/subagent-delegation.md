@@ -10,6 +10,8 @@ note: |
 sources:
   - https://platform.claude.com/docs/en/about-claude/models/choosing-a-model
   - https://learn.chatgpt.com/docs/model-selection
+  - https://learn.chatgpt.com/docs/models
+  - https://learn.chatgpt.com/docs/pricing
   - https://developers.openai.com/api/docs/guides/deployment-checklist
   - https://code.claude.com/docs/en/sub-agents
   - https://code.claude.com/docs/en/model-config
@@ -49,23 +51,23 @@ subagent を起動するたびに、作業の範囲、検算の方法、途中�
 
 | 作業 | Claude の候補 | Codex の候補 |
 | --- | --- | --- |
-| 抽出・分類・定型変換 | Haiku 5.5 | `gpt-6-luna` / low |
-| 範囲が明確な調査・実装・文書作成 | Sonnet 5.5 | `gpt-6.1-sol` / medium |
-| 複雑な判断・長時間の実装・監査 | Opus 5.5 | `gpt-6.1-sol` / high |
-| 通常候補が要件を満たせない問題 | Fable 5.1 | `gpt-6-astra` / medium |
+| 抽出・分類・定型変換 | Haiku 5.5 | `gpt-6.2-sol` / low |
+| 範囲が明確な調査・実装・文書作成 | Sonnet 5.5 | `gpt-6.2-sol` / medium |
+| 複雑な判断・長時間の実装・監査 | Opus 5.5 | `gpt-6.3-astra` / medium |
+| 通常候補が要件を満たせない問題 | Fable 5.2 / high | `gpt-6.3-astra` / high |
 
-※ 表 1 作業ごとの開始候補。Codex の `/` の後ろは reasoning effort。同じ行のモデルが同等性能という意味ではない
+※ 表 1 作業ごとの開始候補。`/` の後ろは reasoning effort。Claude の effort を書いていない候補は引き継ぎに任せる。同じ行のモデルが同等性能という意味ではない
 
 - 抽出・分類・定型変換は、対象と判定条件を指定でき、原文または機械検査で結果を確かめられる作業に限る。
   ファイル列挙、根拠箇所の抽出、決められた分類、要約、整形、既知のコマンドの実行が該当する。
   探索範囲や分類基準を作る判断まで渡す場合は、次の候補から選ぶ
 - 範囲が明確な調査・実装・文書作成には、局所的な不具合修正、複数資料の突合、受け入れ条件が明確なレビューを含める。
-  資料が長いことやファイルが多いことだけを理由に Opus・Fable・Astra を選ばない
+  資料が長いことやファイルが多いことだけを理由に Opus・Astra・Fable を選ばない
 - 複雑な判断・長時間の実装・監査は、矛盾する要件の整理、設計上の取捨、広範囲の改修、例外や規範の欠落を探すレビューに使う。
   誤りを検算で見つけにくい作業や、途中で方針を立て直す必要がある作業もここから始める
-- Fable・Astra は、通常候補で満たせない要件を説明できる場合に選ぶ。
-  Claude では Opus の高 effort でも足りない高度な推論や長時間の作業、Codex では Sol の高 effort でも品質を満たせない問題が該当する。
-  Astra は、同じ種類の作業の測定で Sol より早く完了すると確かめられた場合に、所要時間の要件を満たす候補としても選べる。
+- 通常候補が要件を満たせない問題の行は、上の行の候補では要件を満たせないと説明できる場合に選ぶ。
+  Claude では Opus 5.5 を `high` まで上げても足りない場合、Codex では `gpt-6.3-astra` / medium で品質を満たせない場合が該当する。
+  Claude では Opus の `xhigh`・`max` を使わず、Fable 5.2 / high へ切り替える。
   最初からその不足を予測できる根拠がある場合は、失敗する起動を先に挟む必要はない
 - 画像・図面・スクリーンショットを読んで抽出・比較する作業と、図面や写真から 3D データ（OBJ・CAD の記述）を起こす作業は、
   Codex の `gpt-6.1-terra` / medium も候補にする。画像は `codex exec -i <ファイル>` で渡す。
@@ -74,6 +76,8 @@ subagent を起動するたびに、作業の範囲、検算の方法、途中�
 
 why: 委譲の費用と所要時間には、モデルの実行だけでなく、やり直しと親の検算も含まれる。
 作業を分割し、品質を満たす候補を選ぶことで、定型作業の使用量を抑えながら判断が必要な箇所に性能を使える。
+Claude Code と Codex をハーネスにした公開測定では、Fable 5.2 の high が Opus 5.5 の max と同じ点数を、より少ない API 費用と時間で出す。
+Astra の medium は Sol の high より点数が高く、Sol の low は Luna の max より点数が高く速い。
 Terra は視覚推論と画面操作に向けた単価の低いモデルで、coding の公開測定では Sol を下回る。
 画像から形を起こせても寸法を読み違えることがあり、生成できたことは図面に忠実なことの証拠にならない。
 
@@ -81,13 +85,16 @@ Terra は視覚推論と画面操作に向けた単価の低いモデルで、co
 
 - Codex の単純な抽出は `low`、診断・比較・実装は `medium` から始める。
   複数の制約を同時に扱う作業では `high` を使う。
-  `xhigh`・`max` は、代表的な作業で品質の改善を確かめた場合に使う。Luna を一律に `high` にしない
-- Claude の effort は、使う起動方法で指定できる場合に選ぶ。
-  Haiku・Sonnet・Opus は `medium`、Fable は `high` を開始候補とし、例外の検証や難しい不具合の診断には `high` 以上を検討する。
-  指定方法は[Claude Code では](#claude-code-では)に従う
+  `xhigh`・`max` は、代表的な作業で品質の改善を確かめた場合に使う
+- Claude の effort は引き継ぎに任せ、引き継がれる値と違う effort にしたいときだけ起動ごとに指定する。
+  表 1 に effort を書いた候補（Fable 5.2 / high）と、判断の深さが足りずに effort を上げるときが該当する。
+  指定方法と引き継がれる値は[Claude Code では](#claude-code-では)に従う
 - 要件を満たさなかったら、入力や依頼文の不足を先に確かめる。
   判断の深さが足りない場合は同じモデルの effort を上げ、方針の維持や例外の発見が足りない場合はモデルを切り替える。
+  Opus 5.5 は `high` までにし、その先は Fable 5.2 / high へ切り替える。
   同じ条件での再起動を繰り返さない
+- 委譲した成果物へのユーザーの反応（手戻りの指摘、品質への不満）から品質が足りないと判断したら、
+  そのセッションで以降に委譲する同じ種類の作業は、表 1 の一段上の行の候補か、同じモデルの一段上の effort から始める
 - 切り替えるときは、失敗した要件と検算結果を次の依頼に渡す。
   前のモデルの結論だけを引き継がない
 
@@ -111,21 +118,7 @@ subagent を起動したら、結果と一緒に次を伝える。黙って並�
 - 起動した subagent の数
 - それぞれに任せた作業
 - それぞれの委譲先（Claude か Codex か）、モデル、指定した effort。継承した場合は継承と書く
-- Fable・Astra を選んだ場合は、通常候補では要件を満たせない理由
-
-## Fable・Astra と高 effort の起動前に使用量を確かめる
-
-Fable・Astra、または `xhigh`・`max` の subagent を起動する前に、週の上限に対する残りと、
-1 日あたりの目安に対する今日の消費を確かめる。起動を重ねるたびに、残量を取り直す。
-
-- 起動すると今日の消費が 1 日の目安を超える見込みなら、起動する前に消費の見込みと残りを伝え、
-  続けるか、ペースを落とすかを確認する
-- 残量や消費の見込みを取得できないときは、分からない項目を伝え、該当する起動を 1 回ずつに区切る
-- API の token 単価を、Claude Code・Codex の契約枠の消費率として扱わない。
-  fork の入力、出力、推論、再試行を含む作業全体で評価する
-
-why: 高い effort や複数の同時起動は、結果を受け取る前に使用量を増やす。
-残量と作業全体の消費を見ずに起動を重ねると、他の作業に使う分まで使い切る。
+- 表 1 の通常候補が要件を満たせない問題の行の候補を選んだ場合は、上の行の候補では要件を満たせない理由
 
 ## 待っている間に、結果に依存しない作業を進める
 
@@ -195,11 +188,13 @@ why: skill の説明の多くはメインのセッションに向けて書かれ
   `claude-sonnet-5-5` のような版名を渡すと、入力の検証で拒否されて起動しない。
   alias は、接続先や親のモデルによって別の版を指すことがある
 - 表 1 の公開版に固定する場合は、agent 定義の `model` frontmatter に
-  `claude-haiku-5-5`、`claude-sonnet-5-5`、`claude-opus-5-5`、`claude-fable-5-1` を書く。
+  `claude-haiku-5-5`、`claude-sonnet-5-5`、`claude-opus-5-5`、`claude-fable-5-2` を書く。
   frontmatter は版名を受け付ける（[Subagents の Choose a model](https://code.claude.com/docs/en/sub-agents)）。
-  Haiku 5.5 は Claude Code v2.1.293 以降で使う
-- effort は subagent 定義の `effort` frontmatter で指定できるが、環境変数や契約・組織の上限が優先される場合がある。
-  起動ツールに effort の指定欄が無い場合は、定義またはセッションから引き継いだ値を確認する。
+  Haiku 5.5 は Claude Code v2.1.293 以降、Fable 5.2 は v2.1.321 以降で使う
+- effort を起動ごとに変えるときは、Agent ツールの `effort` 引数で渡す。v2.1.292 以降で使え、fork では使えない。
+  渡さないと、親と同じモデルの subagent は親のセッションの effort で動き、別のモデルの subagent は subagent 定義の `effort` frontmatter に従う。
+  Claude Code での Fable 5.2・Opus 5.5・Sonnet 5.5・Haiku 5.5 の既定は `medium` なので、Fable 5.2 を `high` で動かすときは引数で渡す。
+  環境変数 `CLAUDE_CODE_EFFORT_LEVEL` は引数と定義の両方より優先される。
   依頼文に effort を書くだけでは設定したことにしない。委譲のために永続設定を自動変更しない
 - fork（`subagent_type: fork`）は `model` を無視して親のモデルを継承する。
   fork を使うのは、会話の文脈をそのまま渡す必要があるときだけにする
@@ -212,7 +207,7 @@ Bash で `codex exec` を呼ぶ。依頼文は引数で渡し、結果は `-o` �
 
 ```bash
 codex exec -p dotfiles -s read-only -C <作業ディレクトリの絶対パス> \
-  -m gpt-6.1-sol -c model_reasoning_effort="medium" \
+  -m gpt-6.2-sol -c model_reasoning_effort="medium" \
   -o <scratchpad>/codex-<名前>.txt "<依頼文>" < /dev/null
 ```
 
